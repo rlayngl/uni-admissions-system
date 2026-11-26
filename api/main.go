@@ -34,11 +34,12 @@ const (
 )
 
 type App struct {
-	db        *pgxpool.Pool
-	rdb       *redis.Client
-	pepper    []byte
-	dummyHash string
-	ttl       time.Duration
+	db           *pgxpool.Pool
+	rdb          *redis.Client
+	pepper       []byte
+	userIDCrypto *UserIDCrypto
+	dummyHash    string
+	ttl          time.Duration
 }
 
 type Principal struct {
@@ -355,51 +356,79 @@ func (a *App) createApplication(w http.ResponseWriter, r *http.Request, p *Princ
 		fail(w, http.StatusForbidden, "operation not permitted")
 		return
 	}
-	if !a.rateLimit(w, r, "create-minute:"+p.ID, 5, time.Minute) || !a.rateLimit(w, r, "create-hour:"+p.ID, 30, time.Hour) {
+
+	if !a.rateLimit(w, r, "create-minute:"+p.ID, 5, time.Minute) ||
+		!a.rateLimit(w, r, "create-hour:"+p.ID, 30, time.Hour) {
 		return
 	}
+
 	var in struct {
 		TypeCode string `json:"document_type_code"`
 		Comment  string `json:"comment"`
 	}
-	if decode(w, r, &in) != nil || strings.TrimSpace(in.TypeCode) == "" || len([]rune(in.Comment)) > 2000 {
+
+	if decode(w, r, &in) != nil ||
+		strings.TrimSpace(in.TypeCode) == "" ||
+		len([]rune(in.Comment)) > 2000 {
 		fail(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+
 	in.TypeCode = strings.TrimSpace(in.TypeCode)
 	in.Comment = strings.TrimSpace(in.Comment)
+
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if idempotencyKey != "" && (len(idempotencyKey) < 8 || len(idempotencyKey) > 128 || strings.ContainsAny(idempotencyKey, "\r\n")) {
+	if idempotencyKey != "" &&
+		(len(idempotencyKey) < 8 ||
+			len(idempotencyKey) > 128 ||
+			strings.ContainsAny(idempotencyKey, "\r\n")) {
 		fail(w, http.StatusBadRequest, "Idempotency-Key must be 8..128 characters")
 		return
 	}
-	// The request fingerprint makes reuse of the same key with a different
-	// payload a conflict, instead of accidentally replaying another operation.
+
 	payloadBytes, err := json.Marshal(struct {
 		DocumentTypeCode string `json:"document_type_code"`
 		Comment          string `json:"comment"`
-	}{DocumentTypeCode: in.TypeCode, Comment: in.Comment})
+	}{
+		DocumentTypeCode: in.TypeCode,
+		Comment:          in.Comment,
+	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+
 	payloadSum := sha256.Sum256(payloadBytes)
 	idempotencyPayloadHash := hex.EncodeToString(payloadSum[:])
+
 	if idempotencyKey == "" {
-		// The key and its fingerprint are either both NULL or both present.
 		idempotencyPayloadHash = ""
 	}
+
 	typ, err := a.getDocumentType(r.Context(), in.TypeCode)
 	if err != nil || !typ.Active {
 		fail(w, http.StatusUnprocessableEntity, "document type unavailable")
 		return
 	}
+
 	id, err := newUUID()
 	if err != nil {
 		log.Printf("application id generation failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+
+	// Encrypt the owner UUID before storing the application.
+	encryptedOwnerID, err := a.userIDCrypto.Encrypt(p.ID, id)
+	if err != nil {
+		log.Printf("application owner encryption failed: %v", err)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	// Deterministic HMAC is used only for searching applications by owner.
+	ownerLookup := a.userIDCrypto.Lookup(p.ID)
+
 	tx, err := a.db.Begin(r.Context())
 	if err != nil {
 		log.Printf("begin create application failed: %v", err)
@@ -407,50 +436,160 @@ func (a *App) createApplication(w http.ResponseWriter, r *http.Request, p *Princ
 		return
 	}
 	defer tx.Rollback(r.Context())
+
 	var created time.Time
-	err = tx.QueryRow(r.Context(), `INSERT INTO applications(application_id,owner_user_id,service_unit_code,document_type_id,comment,idempotency_key,idempotency_payload_hash)
-    	VALUES($1::uuid,$2::uuid,$3,$4,NULLIF($5::text,''),NULLIF($6::text,''),NULLIF($7::text,''))
-    	ON CONFLICT (owner_user_id,idempotency_key) DO NOTHING RETURNING created_at`, id, p.ID, defaultUnit(p.Unit), typ.ID, in.Comment, idempotencyKey, idempotencyPayloadHash).Scan(&created)
+
+	err = tx.QueryRow(r.Context(), `
+INSERT INTO applications(
+application_id,
+owner_user_id_enc,
+owner_user_id_lookup,
+service_unit_code,
+document_type_id,
+comment,
+idempotency_key,
+idempotency_payload_hash
+)
+VALUES(
+$1::uuid,
+$2,
+$3,
+$4,
+$5,
+NULLIF($6::text,''),
+NULLIF($7::text,''),
+NULLIF($8::text,'')
+)
+ON CONFLICT (owner_user_id_lookup, idempotency_key)
+DO NOTHING
+RETURNING created_at`,
+		id,
+		encryptedOwnerID,
+		ownerLookup,
+		defaultUnit(p.Unit),
+		typ.ID,
+		in.Comment,
+		idempotencyKey,
+		idempotencyPayloadHash,
+	).Scan(&created)
+
 	if errors.Is(err, pgx.ErrNoRows) && idempotencyKey != "" {
 		var existingID, existingStatus, existingTypeCode, existingHash string
 		var existingCreated time.Time
-		err = tx.QueryRow(r.Context(), `SELECT a.application_id::text,a.status,a.created_at,dt.code,a.idempotency_payload_hash
-			FROM applications a JOIN document_types dt USING(document_type_id)
-			WHERE a.owner_user_id=$1::uuid AND a.idempotency_key=$2`, p.ID, idempotencyKey).Scan(&existingID, &existingStatus, &existingCreated, &existingTypeCode, &existingHash)
+
+		err = tx.QueryRow(r.Context(), `
+SELECT
+a.application_id::text,
+a.status,
+a.created_at,
+dt.code,
+a.idempotency_payload_hash
+FROM applications a
+JOIN document_types dt USING(document_type_id)
+WHERE a.owner_user_id_lookup=$1
+AND a.idempotency_key=$2`,
+			ownerLookup,
+			idempotencyKey,
+		).Scan(
+			&existingID,
+			&existingStatus,
+			&existingCreated,
+			&existingTypeCode,
+			&existingHash,
+		)
+
 		if err != nil {
-			log.Printf("idempotency lookup failed request_id=%s: %v", r.Header.Get("X-Request-ID"), err)
+			log.Printf("idempotency lookup failed request_id=%s: %v",
+				r.Header.Get("X-Request-ID"), err)
 			fail(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+
 		if existingHash != idempotencyPayloadHash {
-			fail(w, http.StatusConflict, "Idempotency-Key was already used with a different request")
+			fail(w, http.StatusConflict,
+				"Idempotency-Key was already used with a different request")
 			return
 		}
+
 		if err := tx.Commit(r.Context()); err != nil {
 			log.Printf("idempotent replay transaction completion failed: %v", err)
 			fail(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+
 		w.Header().Set("Idempotency-Replayed", "true")
-		a.audit(r.Context(), p, "application_create_replayed", "application", existingID, "success", r, map[string]any{"idempotency_key": idempotencyKey})
-		writeJSON(w, http.StatusCreated, map[string]any{"application_id": existingID, "status": existingStatus, "created_at": existingCreated, "document_type_code": existingTypeCode})
+
+		a.audit(r.Context(), p,
+			"application_create_replayed",
+			"application",
+			existingID,
+			"success",
+			r,
+			map[string]any{"idempotency_key": idempotencyKey},
+		)
+
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"application_id":     existingID,
+			"status":             existingStatus,
+			"created_at":         existingCreated,
+			"document_type_code": existingTypeCode,
+		})
 		return
 	}
+
 	if err == nil {
-		_, err = tx.Exec(r.Context(), `INSERT INTO audit_events(actor_user_id,event_type,entity_type,entity_ref,outcome,request_id,source_ip,details)
-			VALUES($1::uuid,'application_created','application',$2,'success',$3::uuid,$4::inet,jsonb_build_object('document_type_code',$5::text,'idempotency_key',$6::text))`, p.ID, id, r.Header.Get("X-Request-ID"), clientIP(r), typ.Code, idempotencyKey)
+		_, err = tx.Exec(r.Context(), `
+INSERT INTO audit_events(
+actor_user_id,
+event_type,
+entity_type,
+entity_ref,
+outcome,
+request_id,
+source_ip,
+details
+)
+VALUES(
+$1::uuid,
+'application_created',
+'application',
+$2,
+'success',
+$3::uuid,
+$4::inet,
+jsonb_build_object(
+'document_type_code', $5::text,
+'idempotency_key', $6::text
+)
+)`,
+			p.ID,
+			id,
+			r.Header.Get("X-Request-ID"),
+			clientIP(r),
+			typ.Code,
+			idempotencyKey,
+		)
 	}
+
 	if err != nil {
-		log.Printf("create application transaction failed request_id=%s: %v", r.Header.Get("X-Request-ID"), err)
+		log.Printf("create application transaction failed request_id=%s: %v",
+			r.Header.Get("X-Request-ID"), err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+
 	if err := tx.Commit(r.Context()); err != nil {
 		log.Printf("create application commit failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"application_id": id, "status": "submitted", "created_at": created, "document_type_code": typ.Code})
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"application_id":     id,
+		"status":             "submitted",
+		"created_at":         created,
+		"document_type_code": typ.Code,
+	})
 }
 
 func defaultUnit(unit string) string {
@@ -479,9 +618,10 @@ func (a *App) application(w http.ResponseWriter, r *http.Request, p *Principal) 
 		FROM applications a JOIN document_types dt USING(document_type_id) WHERE a.application_id=$1::uuid`
 	args := []any{id}
 	if p.Role == "USER" {
+		ownerLookup := a.userIDCrypto.Lookup(p.ID)
 		// Scope is applied in SQL so another user's row is never materialized by this query.
-		query += ` AND a.owner_user_id=$2::uuid`
-		args = append(args, p.ID)
+		query += ` AND a.owner_user_id_lookup=$2`
+		args = append(args, ownerLookup)
 	} else {
 		query += ` AND a.service_unit_code=$2`
 		args = append(args, p.Unit)
@@ -584,17 +724,24 @@ func (a *App) listApplications(w http.ResponseWriter, r *http.Request, p *Princi
 			return
 		}
 	}
-	baseWhere := `($1='' OR a.status=$1) AND ($2='' OR dt.code=$2) AND ($3::timestamptz IS NULL OR a.created_at >= $3::timestamptz) AND ($4::timestamptz IS NULL OR a.created_at <= $4::timestamptz) AND (($5='USER' AND a.owner_user_id=$6::uuid) OR ($5='ADMIN' AND a.service_unit_code=$7))`
+	ownerLookup := a.userIDCrypto.Lookup(p.ID)
+
+	baseWhere := `($1='' OR a.status=$1)
+		AND ($2='' OR dt.code=$2)
+		AND ($3::timestamptz IS NULL OR a.created_at >= $3::timestamptz)
+		AND ($4::timestamptz IS NULL OR a.created_at <= $4::timestamptz)
+		AND (($5='USER' AND a.owner_user_id_lookup=$6)
+		OR ($5='ADMIN' AND a.service_unit_code=$7))`
 	var total int64
 	countSQL := `SELECT count(*) FROM applications a JOIN document_types dt USING(document_type_id) WHERE ` + baseWhere
-	if err := a.db.QueryRow(r.Context(), countSQL, status, typeCode, from, to, p.Role, p.ID, p.Unit).Scan(&total); err != nil {
+	if err := a.db.QueryRow(r.Context(), countSQL, status, typeCode, from, to, p.Role, ownerLookup, p.Unit).Scan(&total); err != nil {
 		log.Printf("application count failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	offset := (page - 1) * pageSize
 	rows, err := a.db.Query(r.Context(), `SELECT a.application_id::text,dt.code,a.status,COALESCE(a.comment,''),a.created_at
-		FROM applications a JOIN document_types dt USING(document_type_id) WHERE `+baseWhere+` ORDER BY a.created_at DESC LIMIT $8 OFFSET $9`, status, typeCode, from, to, p.Role, p.ID, p.Unit, pageSize, offset)
+		FROM applications a JOIN document_types dt USING(document_type_id) WHERE `+baseWhere+` ORDER BY a.created_at DESC LIMIT $8 OFFSET $9`, status, typeCode, from, to, p.Role, ownerLookup, p.Unit, pageSize, offset)
 	if err != nil {
 		log.Printf("list applications failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
@@ -629,19 +776,33 @@ func (a *App) changeStatus(w http.ResponseWriter, r *http.Request, p *Principal)
 	if !a.rateLimit(w, r, "status-change:"+p.ID, 20, time.Minute) {
 		return
 	}
+
 	var in struct {
 		Status string `json:"status"`
 		Reason string `json:"reason"`
 	}
+
 	if decode(w, r, &in) != nil || len([]rune(in.Reason)) > 2000 {
 		fail(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if in.Status != "submitted" && in.Status != "in_review" && in.Status != "approved" && in.Status != "rejected" && in.Status != "cancelled" {
+
+	if in.Status != "submitted" &&
+		in.Status != "in_review" &&
+		in.Status != "approved" &&
+		in.Status != "rejected" &&
+		in.Status != "cancelled" {
 		fail(w, http.StatusBadRequest, "invalid target status")
 		return
 	}
+
 	id := r.PathValue("application_id")
+
+	if !validUUID(id) {
+		fail(w, http.StatusNotFound, "application not found")
+		return
+	}
+
 	tx, err := a.db.Begin(r.Context())
 	if err != nil {
 		log.Printf("begin status transaction failed: %v", err)
@@ -649,40 +810,108 @@ func (a *App) changeStatus(w http.ResponseWriter, r *http.Request, p *Principal)
 		return
 	}
 	defer tx.Rollback(r.Context())
+
+	// Получаем текущий статус заявки, подразделение и зашифрованный UUID владельца.
 	var old, unit string
 	var updated time.Time
-	if !validUUID(id) {
-		fail(w, http.StatusNotFound, "application not found")
-		return
-	}
-	err = tx.QueryRow(r.Context(), `SELECT status,service_unit_code,updated_at FROM applications WHERE application_id=$1::uuid FOR UPDATE`, id).Scan(&old, &unit, &updated)
+	var ownerIDEnc []byte
+
+	err = tx.QueryRow(
+		r.Context(),
+		`SELECT status, service_unit_code, updated_at, owner_user_id_enc
+		 FROM applications
+		 WHERE application_id = $1::uuid
+		 FOR UPDATE`,
+		id,
+	).Scan(&old, &unit, &updated, &ownerIDEnc)
+
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, http.StatusNotFound, "application not found")
 		return
 	}
+
 	if err != nil {
-		log.Printf("status target query failed request_id=%s: %v", r.Header.Get("X-Request-ID"), err)
+		log.Printf(
+			"status target query failed request_id=%s: %v",
+			r.Header.Get("X-Request-ID"),
+			err,
+		)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if unit != p.Unit {
-		a.audit(r.Context(), p, "status_change_denied", "application", id, "denied", r, nil)
-		fail(w, http.StatusForbidden, "application outside service scope")
+
+	// Расшифровываем UUID владельца заявки.
+	ownerID, err := a.userIDCrypto.Decrypt(ownerIDEnc, id)
+	if err != nil {
+		log.Printf(
+			"decrypt application owner failed application_id=%s request_id=%s: %v",
+			id,
+			r.Header.Get("X-Request-ID"),
+			err,
+		)
+		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	allowed := map[string][]string{"submitted": {"in_review", "cancelled"}, "in_review": {"approved", "rejected", "cancelled"}, "approved": {"cancelled"}, "rejected": {"in_review"}}
+
+	// Получаем email владельца по расшифрованному UUID.
+	var recipientEmail string
+
+	err = tx.QueryRow(
+		r.Context(),
+		`SELECT email FROM users WHERE user_id = $1::uuid`,
+		ownerID,
+	).Scan(&recipientEmail)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		log.Printf(
+			"application owner not found in users application_id=%s",
+			id,
+		)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	if err != nil {
+		log.Printf(
+			"get application owner email failed application_id=%s: %v",
+			id,
+			err,
+		)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	allowed := map[string][]string{
+		"submitted": {"in_review", "cancelled"},
+		"in_review": {"approved", "rejected", "cancelled"},
+		"approved":  {"cancelled"},
+		"rejected":  {"in_review"},
+	}
+
+	// Если статус не меняется, возвращаем текущие данные без создания события.
 	if old == in.Status {
 		if err := tx.Commit(r.Context()); err != nil {
+			log.Printf("status transaction commit failed: %v", err)
 			fail(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"application_id": id, "old_status": old, "status": old, "changed_at": updated, "changed_by": p.ID})
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"application_id": id,
+			"old_status":     old,
+			"status":         old,
+			"changed_at":     updated,
+			"changed_by":     p.ID,
+		})
 		return
 	}
-	if (in.Status == "rejected" || in.Status == "cancelled") && strings.TrimSpace(in.Reason) == "" {
+
+	if (in.Status == "rejected" || in.Status == "cancelled") &&
+		strings.TrimSpace(in.Reason) == "" {
 		fail(w, http.StatusBadRequest, "reason is required for rejected/cancelled status")
 		return
 	}
+
 	ok := false
 	for _, next := range allowed[old] {
 		if next == in.Status {
@@ -690,39 +919,153 @@ func (a *App) changeStatus(w http.ResponseWriter, r *http.Request, p *Principal)
 			break
 		}
 	}
+
 	if !ok {
 		fail(w, http.StatusBadRequest, "invalid status transition")
 		return
 	}
-	if err := tx.QueryRow(r.Context(), `UPDATE applications SET status=$1,updated_at=now() WHERE application_id=$2::uuid RETURNING updated_at`, in.Status, id).Scan(&updated); err != nil {
+
+	// Проверяем, относится ли заявка к подразделению сотрудника.
+	if unit != p.Unit {
+		a.audit(r.Context(), p, "status_change_denied", "application", id, "denied", r, nil)
+		fail(w, http.StatusForbidden, "application outside service scope")
+		return
+	}
+
+	// Обновляем статус заявки.
+	err = tx.QueryRow(
+		r.Context(),
+		`UPDATE applications
+		 SET status = $1, updated_at = now()
+		 WHERE application_id = $2::uuid
+		 RETURNING updated_at`,
+		in.Status,
+		id,
+	).Scan(&updated)
+
+	if err != nil {
 		log.Printf("update status failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	_, err = tx.Exec(r.Context(), `INSERT INTO application_status_history(application_id,changed_by_user_id,old_status,new_status,reason,request_id) VALUES($1::uuid,$2::uuid,$3,$4,NULLIF($5,''),$6::uuid)`, id, p.ID, old, in.Status, strings.TrimSpace(in.Reason), r.Header.Get("X-Request-ID"))
+
+	// Сохраняем историю изменения статуса.
+	_, err = tx.Exec(
+		r.Context(),
+		`INSERT INTO application_status_history(
+			application_id,
+			changed_by_user_id,
+			old_status,
+			new_status,
+			reason,
+			request_id
+		)
+		VALUES($1::uuid, $2::uuid, $3, $4, NULLIF($5, ''), $6::uuid)`,
+		id,
+		p.ID,
+		old,
+		in.Status,
+		strings.TrimSpace(in.Reason),
+		r.Header.Get("X-Request-ID"),
+	)
+
 	if err == nil {
+		// Записываем событие аудита.
 		reasonDigest := sha256.Sum256([]byte(strings.TrimSpace(in.Reason)))
-		_, err = tx.Exec(r.Context(), `INSERT INTO audit_events(actor_user_id,event_type,entity_type,entity_ref,outcome,request_id,source_ip,details)
-			VALUES($1::uuid,'application_status_changed','application',$2,'success',$3::uuid,$4::inet,jsonb_build_object('from',$5,'to',$6,'reason_sha256',$7))`, p.ID, id, r.Header.Get("X-Request-ID"), clientIP(r), old, in.Status, hex.EncodeToString(reasonDigest[:]))
+
+		_, err = tx.Exec(
+			r.Context(),
+			`INSERT INTO audit_events(
+				actor_user_id,
+				event_type,
+				entity_type,
+				entity_ref,
+				outcome,
+				request_id,
+				source_ip,
+				details
+			)
+			VALUES(
+				$1::uuid,
+				'application_status_changed',
+				'application',
+				$2,
+				'success',
+				$3::uuid,
+				$4::inet,
+				jsonb_build_object(
+					'from', $5::text,
+					'to', $6::text,
+					'reason_sha256', $7::text
+				)
+			)`,
+			p.ID,
+			id,
+			r.Header.Get("X-Request-ID"),
+			clientIP(r),
+			old,
+			in.Status,
+			hex.EncodeToString(reasonDigest[:]),
+		)
 	}
+
 	if err == nil {
+		// Создаём событие для Worker.
+		// Вместо открытого UUID владельца передаём email получателя.
 		var outboxID string
+
 		outboxID, err = newUUID()
 		if err == nil {
-			_, err = tx.Exec(r.Context(), `INSERT INTO outbox_events(outbox_event_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1::uuid,'application',$2::uuid,'status_changed',jsonb_build_object('application_id',$2,'actor_user_id',$3,'status',$4))`, outboxID, id, p.ID, in.Status)
+			_, err = tx.Exec(
+				r.Context(),
+				`INSERT INTO outbox_events(
+					outbox_event_id,
+					aggregate_type,
+					aggregate_id,
+					event_type,
+					payload
+				)
+				VALUES(
+					$1::uuid,
+					'application',
+					$2::uuid,
+					'status_changed',
+					jsonb_build_object(
+						'application_id', $2::text,
+						'actor_user_id', $3::text,
+						'status', $4::text,
+						'recipient_email', $5::text
+					)
+				)`,
+				outboxID,
+				id,
+				p.ID,
+				in.Status,
+				recipientEmail,
+			)
 		}
 	}
+
 	if err != nil {
 		log.Printf("status transaction write failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+
+	// Фиксируем все изменения одной транзакцией.
 	if err := tx.Commit(r.Context()); err != nil {
 		log.Printf("status transaction commit failed: %v", err)
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"application_id": id, "old_status": old, "status": in.Status, "changed_at": updated, "changed_by": p.ID})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"application_id": id,
+		"old_status":     old,
+		"status":         in.Status,
+		"changed_at":     updated,
+		"changed_by":     p.ID,
+	})
 }
 
 func (a *App) issue(w http.ResponseWriter, r *http.Request, p *Principal) {
@@ -750,13 +1093,51 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, p *Principal) {
 		return
 	}
 	defer tx.Rollback(ctx)
+	var encryptedOwnerID []byte
 	var owner, unit, status string
 	var docTypeTitle string
 	if !validUUID(id) {
 		fail(w, http.StatusNotFound, "application not found")
 		return
 	}
-	err = tx.QueryRow(ctx, `SELECT a.owner_user_id::text,a.service_unit_code,a.status,dt.name FROM applications a JOIN document_types dt USING(document_type_id) WHERE a.application_id=$1::uuid FOR UPDATE OF a`, id).Scan(&owner, &unit, &status, &docTypeTitle)
+	err = tx.QueryRow(ctx, `
+    SELECT
+        a.owner_user_id_enc,
+        a.service_unit_code,
+        a.status,
+        dt.name
+    FROM applications a
+    JOIN document_types dt USING(document_type_id)
+    WHERE a.application_id=$1::uuid
+    FOR UPDATE OF a`,
+		id,
+	).Scan(
+		&encryptedOwnerID,
+		&unit,
+		&status,
+		&docTypeTitle,
+	)
+
+	owner, err = a.userIDCrypto.Decrypt(encryptedOwnerID, id)
+	if err != nil {
+		log.Printf("application owner decryption failed request_id=%s: %v",
+			r.Header.Get("X-Request-ID"), err)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	var recipientEmail string
+	err = a.db.QueryRow(ctx,
+		`SELECT email FROM users WHERE user_id = $1::uuid`,
+		owner,
+	).Scan(&recipientEmail)
+	if err != nil {
+		log.Printf("recipient email err=%s: %v",
+			r.Header.Get("X-Request-ID"), err)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, http.StatusNotFound, "application not found")
 		return
@@ -766,6 +1147,7 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, p *Principal) {
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+
 	if unit != p.Unit {
 		a.audit(ctx, p, "document_issue_denied", "application", id, "denied", r, nil)
 		fail(w, http.StatusForbidden, "application outside service scope")
@@ -812,13 +1194,13 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, p *Principal) {
 		_, err = tx.Exec(ctx, `INSERT INTO document_issue_events(document_id,application_id,actor_user_id,document_hash_sha256,request_id) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5::uuid)`, documentID, id, p.ID, contentHash, r.Header.Get("X-Request-ID"))
 	}
 	if err == nil {
-		_, err = tx.Exec(ctx, `INSERT INTO audit_events(actor_user_id,event_type,entity_type,entity_ref,outcome,request_id,source_ip,details) VALUES($1::uuid,'document_issued','document',$2,'success',$3::uuid,$4::inet,jsonb_build_object('application_id',$5,'document_number',$6,'sha256',$7))`, p.ID, documentID, r.Header.Get("X-Request-ID"), clientIP(r), id, number, contentHash)
+		_, err = tx.Exec(ctx, `INSERT INTO audit_events(actor_user_id,event_type,entity_type,entity_ref,outcome,request_id,source_ip,details) VALUES($1::uuid,'document_issued','document',$2,'success',$3::uuid,$4::inet,jsonb_build_object('application_id',$5::text,'document_number',$6::text,'sha256',$7::text))`, p.ID, documentID, r.Header.Get("X-Request-ID"), clientIP(r), id, number, contentHash)
 	}
 	if err == nil {
 		var outboxID string
 		outboxID, err = newUUID()
 		if err == nil {
-			_, err = tx.Exec(ctx, `INSERT INTO outbox_events(outbox_event_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1::uuid,'document',$2::uuid,'document_ready',jsonb_build_object('application_id',$3,'document_id',$2,'owner_user_id',$4,'document_number',$5))`, outboxID, documentID, id, owner, number)
+			_, err = tx.Exec(ctx, `INSERT INTO outbox_events(outbox_event_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1::uuid,'document',$2::uuid,'document_ready',jsonb_build_object('application_id',$3::text,'document_id',$2::text,'recipient_email',$4::text,'document_number',$5::text))`, outboxID, documentID, id, recipientEmail, number)
 		}
 	}
 	if err != nil {
@@ -1069,6 +1451,13 @@ func main() {
 	if len(pepper) < 32 {
 		log.Fatal("PASSWORD_PEPPER must contain at least 32 bytes")
 	}
+	userIDCrypto, err := NewUserIDCrypto(
+		os.Getenv("USER_ID_ENCRYPTION_KEY"),
+		os.Getenv("USER_ID_LOOKUP_KEY"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if strings.TrimSpace(os.Getenv("DATABASE_URL")) == "" {
 		log.Fatal("DATABASE_URL is required")
 	}
@@ -1102,7 +1491,7 @@ func main() {
 	if err != nil || ttlSeconds < 60 || ttlSeconds > 86400 {
 		log.Fatal("SESSION_TTL_SECONDS must be between 60 and 86400")
 	}
-	a := &App{db: db, rdb: rdb, pepper: pepper, dummyHash: dummyHash, ttl: time.Duration(ttlSeconds) * time.Second}
+	a := &App{db: db, rdb: rdb, pepper: pepper, userIDCrypto: userIDCrypto, dummyHash: dummyHash, ttl: time.Duration(ttlSeconds) * time.Second}
 	a.seed(ctx)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
@@ -1133,7 +1522,7 @@ func main() {
 
 func (a *App) seed(ctx context.Context) {
 	accounts := []struct{ id, uid, name, email, unit, role, password string }{
-		{"11111111-1111-4111-8111-111111111111", "student01", "Алексей Пользователь", "student01@example.local", "STUDENT", "USER", "Student-Demo-2026!"},
+		{"11111111-1111-4111-8111-111111111111", "student01", "Сергей Пользователь", "student01@example.local", "STUDENT", "USER", "Student-Demo-2026!"},
 		{"22222222-2222-4222-8222-222222222222", "student02", "Мария Пользователь", "student02@example.local", "STUDENT", "USER", "Student-Demo-2026!"},
 		{"33333333-3333-4333-8333-333333333333", "staff01", "Ирина Сотрудник", "staff01@example.local", "STUDENT", "ADMIN", "Staff-Demo-2026!"},
 		{"44444444-4444-4444-8444-444444444444", "tech01", "Технический специалист", "tech01@example.local", "", "TECH", "Tech-Demo-2026!"},
@@ -1166,8 +1555,42 @@ func (a *App) seed(ctx context.Context) {
 		{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", accounts[0].id, "STUDY_CERT", "Demo application for student01"},
 		{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", accounts[1].id, "GRADE_CERT", "Demo application for student02"},
 	} {
-		_, err := a.db.Exec(ctx, `INSERT INTO applications(application_id,owner_user_id,service_unit_code,document_type_id,status,comment)
-			SELECT $1::uuid,$2::uuid,'STUDENT',document_type_id,'submitted',$4 FROM document_types WHERE code=$3 ON CONFLICT(application_id) DO NOTHING`, x.id, x.owner, x.typ, x.comment)
+		encryptedOwnerID, err := a.userIDCrypto.Encrypt(x.owner, x.id)
+		if err != nil {
+			log.Printf("seed application owner encryption failed: %v", err)
+			continue
+		}
+
+		ownerLookup := a.userIDCrypto.Lookup(x.owner)
+
+		_, err = a.db.Exec(ctx, `
+        INSERT INTO applications(
+            application_id,
+            owner_user_id_enc,
+            owner_user_id_lookup,
+            service_unit_code,
+            document_type_id,
+            status,
+            comment
+        )
+        SELECT
+            $1::uuid,
+            $2,
+            $3,
+            'STUDENT',
+            document_type_id,
+            'submitted',
+            $5
+        FROM document_types
+        WHERE code=$4
+        ON CONFLICT(application_id) DO NOTHING`,
+			x.id,
+			encryptedOwnerID,
+			ownerLookup,
+			x.typ,
+			x.comment,
+		)
+
 		if err != nil {
 			log.Printf("seed application failed: %v", err)
 		}

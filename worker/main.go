@@ -102,8 +102,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// The consumer acknowledges only after SMTP delivery and a durable status update.
-	// Delivery is at-least-once: the notification ID is stable across broker retries.
+	//Доствка at-least-once
 	go consume(ctx, db, deliveries)
 	log.Printf("worker ready; queue=document.notifications; smtp=%s", env("MAIL_SMTP_ADDR", "mailpit:1025"))
 
@@ -150,20 +149,15 @@ func publishPending(ctx context.Context, db *pgxpool.Pool, ch *amqp.Channel, con
 			continue
 		}
 		applicationID, _ := event.Payload["application_id"].(string)
-		ownerID, _ := event.Payload["owner_user_id"].(string)
 		if applicationID == "" {
 			markOutboxError(ctx, db, event.ID, "missing application_id")
 			continue
 		}
-		var email string
-		if ownerID != "" {
-			err = db.QueryRow(ctx, `SELECT email FROM users WHERE user_id=$1::uuid`, ownerID).Scan(&email)
-		} else {
-			err = db.QueryRow(ctx, `SELECT u.email FROM applications a JOIN users u ON u.user_id=a.owner_user_id WHERE a.application_id=$1::uuid`, applicationID).Scan(&email)
-		}
-		if err != nil {
-			markOutboxError(ctx, db, event.ID, "recipient lookup failed")
-			log.Printf("recipient lookup event_id=%s failed: %v", event.ID, err)
+		email, _ := event.Payload["recipient_email"].(string)
+
+		if strings.TrimSpace(email) == "" {
+			markOutboxError(ctx, db, event.ID, "missing recipient_email")
+			log.Printf("recipient email missing event_id=%s", event.ID)
 			continue
 		}
 
@@ -172,8 +166,8 @@ func publishPending(ctx context.Context, db *pgxpool.Pool, ch *amqp.Channel, con
 			notificationType = "document_ready"
 		}
 		var notificationID int64
-		// source_outbox_event_id is unique, so retrying a publisher pass reuses the
-		// same notification row and message ID rather than inserting a duplicate.
+		//source_outbox_event_id уникален, поэтому попытка ретрая выдаст
+		//то же уведомление, без повторений
 		err = db.QueryRow(ctx, `INSERT INTO notifications(application_id,recipient_user_id,recipient_address,notification_type,status,source_outbox_event_id)
 			SELECT $1::uuid,u.user_id,$2,$3,'pending',$4::uuid FROM users u WHERE u.email=$2
 			ON CONFLICT(source_outbox_event_id) DO UPDATE SET source_outbox_event_id=EXCLUDED.source_outbox_event_id

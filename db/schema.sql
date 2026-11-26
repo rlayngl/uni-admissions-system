@@ -36,21 +36,24 @@ CREATE TABLE document_types (
 
 CREATE TABLE applications (
     application_id UUID PRIMARY KEY,
-    owner_user_id UUID NOT NULL REFERENCES users(user_id),
+    owner_user_id_enc BYTEA NOT NULL,
+    owner_user_id_lookup BYTEA NOT NULL,
     service_unit_code VARCHAR(32) NOT NULL,
     document_type_id SMALLINT NOT NULL REFERENCES document_types(document_type_id),
     status VARCHAR(24) NOT NULL DEFAULT 'submitted'
-        CHECK (status IN ('submitted', 'in_review', 'approved', 'rejected', 'issued', 'cancelled')),
+    CHECK (status IN ('submitted', 'in_review', 'approved', 'rejected', 'issued', 'cancelled')),
     comment TEXT CHECK (comment IS NULL OR char_length(comment) <= 2000),
     idempotency_key VARCHAR(128),
     idempotency_payload_hash VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_applications_owner_idempotency UNIQUE (owner_user_id, idempotency_key),
+    CONSTRAINT uq_applications_owner_idempotency
+    UNIQUE (owner_user_id_lookup, idempotency_key),
+
     CONSTRAINT ck_applications_idempotency_pair CHECK (
-        (idempotency_key IS NULL AND idempotency_payload_hash IS NULL)
-        OR (idempotency_key IS NOT NULL AND char_length(idempotency_key) BETWEEN 8 AND 128
-            AND idempotency_payload_hash ~ '^[0-9a-f]{64}$')
+      (idempotency_key IS NULL AND idempotency_payload_hash IS NULL)
+      OR (idempotency_key IS NOT NULL AND char_length(idempotency_key) BETWEEN 8 AND 128
+      AND idempotency_payload_hash ~ '^[0-9a-f]{64}$')
     )
 );
 
@@ -146,7 +149,7 @@ ALTER TABLE notifications
 
 -- Индексы для проверок полномочий и фильтрации.
 CREATE INDEX idx_applications_owner_status_created
-    ON applications(owner_user_id, status, created_at DESC);
+    ON applications(owner_user_id_lookup, status, created_at DESC);
 CREATE INDEX idx_applications_unit_status_created
     ON applications(service_unit_code, status, created_at DESC);
 CREATE INDEX idx_applications_type_created
