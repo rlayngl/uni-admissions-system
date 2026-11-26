@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -912,13 +913,7 @@ func (a *App) changeStatus(w http.ResponseWriter, r *http.Request, p *Principal)
 		return
 	}
 
-	ok := false
-	for _, next := range allowed[old] {
-		if next == in.Status {
-			ok = true
-			break
-		}
-	}
+	ok := slices.Contains(allowed[old], in.Status)
 
 	if !ok {
 		fail(w, http.StatusBadRequest, "invalid status transition")
@@ -1101,15 +1096,15 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, p *Principal) {
 		return
 	}
 	err = tx.QueryRow(ctx, `
-    SELECT
-        a.owner_user_id_enc,
-        a.service_unit_code,
-        a.status,
-        dt.name
-    FROM applications a
-    JOIN document_types dt USING(document_type_id)
-    WHERE a.application_id=$1::uuid
-    FOR UPDATE OF a`,
+		SELECT
+			a.owner_user_id_enc,
+			a.service_unit_code,
+			a.status,
+			dt.name
+		FROM applications a
+		JOIN document_types dt USING(document_type_id)
+		WHERE a.application_id=$1::uuid
+		FOR UPDATE OF a`,
 		id,
 	).Scan(
 		&encryptedOwnerID,
@@ -1467,7 +1462,7 @@ func main() {
 	}
 	defer db.Close()
 	connected := false
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		if db.Ping(ctx) == nil {
 			connected = true
 			break
