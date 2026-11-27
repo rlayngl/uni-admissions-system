@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"strings"
 )
 
 type UserIDCrypto struct {
@@ -26,6 +27,9 @@ func NewUserIDCrypto(encryptionKeyB64, lookupKeyB64 string) (*UserIDCrypto, erro
 	if err != nil || len(lookupKey) != 32 {
 		return nil, errors.New("invalid user ID lookup key")
 	}
+	if hmac.Equal(encryptionKey, lookupKey) {
+		return nil, errors.New("user ID encryption and lookup keys must be different")
+	}
 
 	return &UserIDCrypto{
 		encryptionKey: encryptionKey,
@@ -33,7 +37,19 @@ func NewUserIDCrypto(encryptionKeyB64, lookupKeyB64 string) (*UserIDCrypto, erro
 	}, nil
 }
 
+func canonicalApplicationID(applicationID string) (string, error) {
+	if !validUUID(applicationID) {
+		return "", errors.New("invalid application ID")
+	}
+	return strings.ToLower(applicationID), nil
+}
+
 func (c *UserIDCrypto) Encrypt(userID, applicationID string) ([]byte, error) {
+	canonicalID, err := canonicalApplicationID(applicationID)
+	if err != nil {
+		return nil, err
+	}
+
 	block, err := aes.NewCipher(c.encryptionKey)
 	if err != nil {
 		return nil, err
@@ -50,12 +66,17 @@ func (c *UserIDCrypto) Encrypt(userID, applicationID string) ([]byte, error) {
 	}
 
 	// applicationID используется как дополнительный контекст.
-	ciphertext := gcm.Seal(nil, nonce, []byte(userID), []byte(applicationID))
+	ciphertext := gcm.Seal(nil, nonce, []byte(userID), []byte(canonicalID))
 
 	return append(nonce, ciphertext...), nil
 }
 
 func (c *UserIDCrypto) Decrypt(data []byte, applicationID string) (string, error) {
+	canonicalID, err := canonicalApplicationID(applicationID)
+	if err != nil {
+		return "", err
+	}
+
 	block, err := aes.NewCipher(c.encryptionKey)
 	if err != nil {
 		return "", err
@@ -77,7 +98,7 @@ func (c *UserIDCrypto) Decrypt(data []byte, applicationID string) (string, error
 		nil,
 		nonce,
 		ciphertext,
-		[]byte(applicationID),
+		[]byte(canonicalID),
 	)
 	if err != nil {
 		return "", err

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -70,5 +73,83 @@ func TestArgon2idVerifier(t *testing.T) {
 	}
 	if verifyPassword("Example-password-2026!", []byte("different-pepper-at-least-32-bytes"), verifier) {
 		t.Fatal("wrong pepper was accepted")
+	}
+}
+
+func newTestUserIDCrypto(t *testing.T) *UserIDCrypto {
+	t.Helper()
+	encryptionKey := make([]byte, 32)
+	lookupKey := make([]byte, 32)
+	if _, err := rand.Read(encryptionKey); err != nil {
+		t.Fatalf("generate encryption key: %v", err)
+	}
+	if _, err := rand.Read(lookupKey); err != nil {
+		t.Fatalf("generate lookup key: %v", err)
+	}
+	crypto, err := NewUserIDCrypto(
+		base64.StdEncoding.EncodeToString(encryptionKey),
+		base64.StdEncoding.EncodeToString(lookupKey),
+	)
+	if err != nil {
+		t.Fatalf("NewUserIDCrypto: %v", err)
+	}
+	return crypto
+}
+
+func TestUserIDCryptoCanonicalizesApplicationUUIDForAAD(t *testing.T) {
+	crypto := newTestUserIDCrypto(t)
+	userID := "11111111-1111-4111-8111-111111111111"
+	applicationID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	upperApplicationID := strings.ToUpper(applicationID)
+
+	ciphertext, err := crypto.Encrypt(userID, applicationID)
+	if err != nil {
+		t.Fatalf("Encrypt lower-case UUID: %v", err)
+	}
+	got, err := crypto.Decrypt(ciphertext, upperApplicationID)
+	if err != nil {
+		t.Fatalf("Decrypt with upper-case UUID: %v", err)
+	}
+	if got != userID {
+		t.Fatalf("Decrypt = %q; want %q", got, userID)
+	}
+
+	ciphertextUpper, err := crypto.Encrypt(userID, upperApplicationID)
+	if err != nil {
+		t.Fatalf("Encrypt upper-case UUID: %v", err)
+	}
+	got, err = crypto.Decrypt(ciphertextUpper, applicationID)
+	if err != nil {
+		t.Fatalf("Decrypt upper-encrypted UUID using lower-case UUID: %v", err)
+	}
+	if got != userID {
+		t.Fatalf("Decrypt = %q; want %q", got, userID)
+	}
+
+	if _, err := crypto.Decrypt(ciphertext, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"); err == nil {
+		t.Fatal("ciphertext was accepted with a different application UUID")
+	}
+	if _, err := crypto.Encrypt(userID, "not-a-uuid"); err == nil {
+		t.Fatal("Encrypt accepted an invalid application UUID")
+	}
+}
+
+func TestNewUserIDCryptoRejectsIdenticalKeys(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	if _, err := NewUserIDCrypto(key, key); err == nil {
+		t.Fatal("identical encryption and lookup keys were accepted")
+	}
+}
+
+func TestValidRecoveryCode(t *testing.T) {
+	valid := strings.Repeat("a1", 24)
+	if !validRecoveryCode(valid) {
+		t.Fatal("valid 48-character lowercase hexadecimal recovery code was rejected")
+	}
+	invalidValues := []string{"", "abc", strings.Repeat("G", 48), strings.Repeat("a", 47), strings.Repeat("a", 49), strings.Repeat("a", 47) + "\n"}
+	for _, value := range invalidValues {
+		if validRecoveryCode(value) {
+			t.Errorf("invalid recovery code %q was accepted", value)
+		}
 	}
 }

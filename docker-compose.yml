@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine3.24
     container_name: db
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-documents}
@@ -23,7 +23,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-bookworm
     container_name: redis
     command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     environment:
@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
 
   mailpit:
-    image: axllent/mailpit:v1.31
+    image: axllent/mailpit:v1.34.0
     container_name: mailpit
     ports:
       - "127.0.0.1:8025:8025"
@@ -71,11 +71,14 @@ services:
       API_ADDR: ${API_ADDR:-:8080}
       USER_ID_ENCRYPTION_KEY: ${USER_ID_ENCRYPTION_KEY:?Set USER_ID_ENCRYPTION_KEY in .env}
       USER_ID_LOOKUP_KEY: ${USER_ID_LOOKUP_KEY:?Set USER_ID_LOOKUP_KEY in .env}
+      MAIL_SMTP_ADDR: ${MAIL_SMTP_ADDR:-mailpit:1025}
+      MAIL_FROM: ${MAIL_FROM:-documents-system@localhost}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
+      mailpit: { condition: service_started }
     restart: unless-stopped
 
   worker:
@@ -93,7 +96,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: nginx:1.27-alpine
+    image: nginx:1.31.10-alpine3.24
     container_name: web
     volumes:
       - ./web:/usr/share/nginx/html:ro
