@@ -1,0 +1,383 @@
+openapi: 3.0.3
+
+info:
+  title: University Documents API
+  version: 1.0.0
+  description: Local laboratory API contract used by OWASP ZAP. All scans must target the local Compose stack only.
+
+servers:
+  - url: http://api:8080
+    description: API service name on the local Docker Compose network
+
+security: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+
+  schemas:
+    LoginRequest:
+      type: object
+      required:
+        - university_id
+        - password
+      properties:
+        university_id:
+          type: string
+          example: student01
+        password:
+          type: string
+          example: Student-Demo-2026!
+
+    RecoveryRequest:
+      type: object
+      required:
+        - university_id
+      properties:
+        university_id:
+          type: string
+          example: student01
+
+    RecoveryConfirmRequest:
+      type: object
+      required:
+        - code
+        - new_password
+      properties:
+        code:
+          type: string
+          minLength: 48
+          maxLength: 48
+        new_password:
+          type: string
+          minLength: 12
+          maxLength: 1024
+
+    ApplicationCreateRequest:
+      type: object
+      required:
+        - document_type_code
+      properties:
+        document_type_code:
+          type: string
+          enum:
+            - STUDY_CERT
+            - GRADE_CERT
+            - ENROLLMENT_CERT
+        comment:
+          type: string
+          maxLength: 2000
+
+    StatusRequest:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - submitted
+            - in_review
+            - approved
+            - rejected
+            - cancelled
+        reason:
+          type: string
+          maxLength: 2000
+
+    IssueRequest:
+      type: object
+      required:
+        - document_title
+      properties:
+        document_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+
+paths:
+  /healthz:
+    get:
+      summary: Dependency health check
+      responses:
+        '200':
+          description: Healthy
+        '503':
+          description: Dependency unavailable
+
+  /api/v1/auth/login:
+    post:
+      summary: Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated
+        '400':
+          description: Invalid request
+        '401':
+          description: Invalid credentials
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/recovery:
+    post:
+      summary: Request password recovery code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryRequest'
+      responses:
+        '202':
+          description: Generic response
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/recovery/confirm:
+    post:
+      summary: Confirm password recovery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryConfirmRequest'
+      responses:
+        '200':
+          description: Password changed
+        '400':
+          description: Invalid or expired code
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/logout:
+    post:
+      security:
+        - bearerAuth: []
+      summary: Revoke current session
+      responses:
+        '200':
+          description: Logged out
+        '401':
+          description: Unauthorized
+
+  /api/v1/applications:
+    get:
+      security:
+        - bearerAuth: []
+      summary: List applications visible to the principal
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+        - in: query
+          name: document_type_code
+          schema:
+            type: string
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+        - in: query
+          name: page_size
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - in: query
+          name: created_from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: created_to
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Visible applications
+        '401':
+          description: Unauthorized
+        '403':
+          description: Role not permitted
+
+    post:
+      security:
+        - bearerAuth: []
+      summary: Create application
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplicationCreateRequest'
+      responses:
+        '201':
+          description: Created or idempotently replayed
+        '400':
+          description: Invalid request
+        '403':
+          description: Role not permitted
+        '409':
+          description: Idempotency key reused with another payload
+
+  /api/v1/applications/{application_id}:
+    parameters:
+      - in: path
+        name: application_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    get:
+      security:
+        - bearerAuth: []
+      summary: Read one application
+      responses:
+        '200':
+          description: Application
+        '401':
+          description: Unauthorized
+        '403':
+          description: Outside service scope
+        '404':
+          description: Not found or not owned
+
+  /api/v1/applications/{application_id}/status:
+    parameters:
+      - in: path
+        name: application_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    patch:
+      security:
+        - bearerAuth: []
+      summary: Change application status (ADMIN only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusRequest'
+      responses:
+        '200':
+          description: Status changed
+        '400':
+          description: Invalid transition
+        '401':
+          description: Unauthorized
+        '403':
+          description: Insufficient role or service scope
+        '404':
+          description: Application not found
+
+  /api/v1/applications/{application_id}/issue:
+    parameters:
+      - in: path
+        name: application_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    post:
+      security:
+        - bearerAuth: []
+      summary: Issue document (ADMIN only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueRequest'
+      responses:
+        '201':
+          description: Document issued
+        '400':
+          description: Application not approved
+        '401':
+          description: Unauthorized
+        '403':
+          description: Insufficient role or service scope
+        '404':
+          description: Application not found
+        '409':
+          description: Document already issued
+
+  /api/v1/documents/{document_id}:
+    get:
+      security:
+        - bearerAuth: []
+      summary: Read an issued document
+      parameters:
+        - in: path
+          name: document_id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Document content and SHA-256
+        '401':
+          description: Unauthorized
+        '403':
+          description: Outside service scope
+        '404':
+          description: Not found or not owned
+
+  /api/v1/audit/events:
+    get:
+      security:
+        - bearerAuth: []
+      summary: Read role-filtered audit events
+      responses:
+        '200':
+          description: Events visible to ADMIN or TECH
+        '401':
+          description: Unauthorized
+        '403':
+          description: Insufficient privileges
+
+  /api/v1/applications/{application_id}/ai/completeness-check:
+    parameters:
+      - in: path
+        name: application_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    post:
+      security:
+        - bearerAuth: []
+      summary: Intentionally unimplemented AI check (LR3 exception)
+      responses:
+        '501':
+          description: Intentionally not implemented
+        '401':
+          description: Unauthorized

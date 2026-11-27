@@ -25,3 +25,7 @@ Thumbs.db
 docs/report_render/
 __pycache__/
 *.pyc
+
+# Local binaries and security scan artifacts
+*.exe
+security/artifacts/
