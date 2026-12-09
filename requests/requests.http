@@ -88,7 +88,7 @@ Content-Type: application/json
 GET {{base}}/documents/{{documentId}}
 Authorization: Bearer {{userToken}}
 
-### OP-08 AI endpoint: must return 501 as allowed by LR-3
+### OP-08 AI analysis via Ollama
 POST {{base}}/applications/{{applicationId}}/ai/completeness-check
 Authorization: Bearer {{userToken}}
 Content-Type: application/json

@@ -73,12 +73,30 @@ services:
       USER_ID_LOOKUP_KEY: ${USER_ID_LOOKUP_KEY:?Set USER_ID_LOOKUP_KEY in .env}
       MAIL_SMTP_ADDR: ${MAIL_SMTP_ADDR:-mailpit:1025}
       MAIL_FROM: ${MAIL_FROM:-documents-system@localhost}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-90}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
       mailpit: { condition: service_started }
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    volumes:
+      - ollama_data:/root/.ollama
+    expose:
+      - "11434"
+    healthcheck:
+      test: [ "CMD", "ollama", "list" ]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
     restart: unless-stopped
 
   worker:
@@ -109,3 +127,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  ollama_data:

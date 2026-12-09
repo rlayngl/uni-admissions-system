@@ -33,6 +33,21 @@
     api('/applications?'+params.toString());
   }
   function getApp() { api('/applications/'+encodeURIComponent(document.querySelector('#appId').value.trim())); }
+  function aiCompletenessCheck() {
+    const id = document.querySelector('#appId').value.trim();
+
+    if (!id) {
+      document.querySelector('#out').textContent =
+          'Сначала создайте заявку или укажите её UUID.';
+      return;
+    }
+
+    api(
+        '/applications/' + encodeURIComponent(id) + '/ai/completeness-check',
+        'POST',
+        {}
+    );
+  }
   function changeStatus() { api('/applications/'+encodeURIComponent(document.querySelector('#appId').value.trim())+'/status','PATCH',{status:document.querySelector('#newStatus').value,reason:document.querySelector('#reason').value}); }
   async function issue() {
     const r=await api('/applications/'+encodeURIComponent(document.querySelector('#appId').value.trim())+'/issue','POST',{document_title:document.querySelector('#documentTitle').value});
@@ -47,7 +62,20 @@
 document.addEventListener('click', (event) => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
-  const actions = {login, logout, recoveryRequest, recoveryConfirm, createApp, listApps, getApp, changeStatus, issue, getDocument, audit};
+  const actions = {
+    login,
+    logout,
+    recoveryRequest,
+    recoveryConfirm,
+    createApp,
+    listApps,
+    getApp,
+    aiCompletenessCheck,
+    changeStatus,
+    issue,
+    getDocument,
+    audit
+  };
   const action = actions[button.dataset.action];
   if (typeof action === 'function') action();
 });

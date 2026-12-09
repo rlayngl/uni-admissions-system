@@ -37,7 +37,11 @@
     </section>
     <section>
       <h2>4. Просмотр и фильтрация заявок</h2>
-      <div class="row"><input id="appId" placeholder="UUID заявки"><button class="secondary" data-action="getApp">Открыть</button></div>
+      <div class="row"><input id="appId" placeholder="UUID заявки"><button class="secondary" data-action="getApp">Открыть</button></div><p class="muted">
+        Локальная языковая модель может проанализировать комментарий заявки
+        и подсказать, какие сведения стоит уточнить.
+        Анализ не меняет статус и не заменяет решения сотрудника.
+      </p><button class="secondary" data-action="aiCompletenessCheck">Проверить полноту комментария с помощью локальной модели</button>
       <div class="row"><select id="filterStatus"><option value="">Все статусы</option><option>submitted</option><option>in_review</option><option>approved</option><option>rejected</option><option>issued</option><option>cancelled</option></select><select id="filterType"><option value="">Все типы</option><option>STUDY_CERT</option><option>GRADE_CERT</option><option>ENROLLMENT_CERT</option></select></div>
       <div class="row"><label class="field"><span>Создано после (RFC3339)</span><input id="createdFrom" placeholder="2026-01-01T00:00:00Z"></label><label class="field"><span>Создано до (RFC3339)</span><input id="createdTo" placeholder="2026-10-01T00:00:00Z"></label></div>
       <div class="row"><label class="field"><span>Страница</span><input id="page" type="number" min="1" value="1"></label><label class="field"><span>Размер страницы</span><input id="pageSize" type="number" min="1" max="100" value="20"></label></div>

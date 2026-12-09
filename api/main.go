@@ -40,6 +40,7 @@ type App struct {
 	rdb          *redis.Client
 	pepper       []byte
 	userIDCrypto *UserIDCrypto
+	llm          *LocalLLM
 	dummyHash    string
 	ttl          time.Duration
 }
@@ -1539,11 +1540,6 @@ func (a *App) resetConfirm(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password_changed"})
 }
 
-func (a *App) aiNotImplemented(w http.ResponseWriter, r *http.Request, p *Principal) {
-	_ = p
-	fail(w, http.StatusNotImplemented, "LLM integration is intentionally not implemented in laboratory 3")
-}
-
 func main() {
 	ctx := context.Background()
 	pepper := []byte(os.Getenv("PASSWORD_PEPPER"))
@@ -1557,6 +1553,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	ollamaTimeoutSeconds, err := strconv.Atoi(env("OLLAMA_TIMEOUT_SECONDS", "90"))
+	if err != nil || ollamaTimeoutSeconds < 5 || ollamaTimeoutSeconds > 300 {
+		log.Fatal("OLLAMA_TIMEOUT_SECONDS must be between 5 and 300")
+	}
+
+	localLLM, err := NewLocalLLM(
+		env("OLLAMA_BASE_URL", "http://ollama:11434"),
+		env("OLLAMA_MODEL", "qwen2.5:1.5b"),
+		time.Duration(ollamaTimeoutSeconds)*time.Second,
+	)
+	if err != nil {
+		log.Fatalf("local LLM configuration failed: %v", err)
+	}
+
 	if strings.TrimSpace(os.Getenv("DATABASE_URL")) == "" {
 		log.Fatal("DATABASE_URL is required")
 	}
@@ -1590,7 +1601,15 @@ func main() {
 	if err != nil || ttlSeconds < 60 || ttlSeconds > 86400 {
 		log.Fatal("SESSION_TTL_SECONDS must be between 60 and 86400")
 	}
-	a := &App{db: db, rdb: rdb, pepper: pepper, userIDCrypto: userIDCrypto, dummyHash: dummyHash, ttl: time.Duration(ttlSeconds) * time.Second}
+	a := &App{
+		db:           db,
+		rdb:          rdb,
+		pepper:       pepper,
+		userIDCrypto: userIDCrypto,
+		llm:          localLLM,
+		dummyHash:    dummyHash,
+		ttl:          time.Duration(ttlSeconds) * time.Second,
+	}
 	a.seed(ctx)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
@@ -1604,7 +1623,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/applications/{application_id}/issue", a.admin(a.issue))
 	mux.HandleFunc("GET /api/v1/documents/{document_id}", a.auth(a.getDocument))
 	mux.HandleFunc("GET /api/v1/audit/events", a.auth(a.auditList))
-	mux.HandleFunc("POST /api/v1/applications/{application_id}/ai/completeness-check", a.auth(a.aiNotImplemented))
+	mux.HandleFunc("POST /api/v1/applications/{application_id}/ai/completeness-check", a.auth(a.aiCompletenessCheck))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db.Ping(r.Context()) != nil || rdb.Ping(r.Context()).Err() != nil {
 			fail(w, http.StatusServiceUnavailable, "dependency unavailable")
@@ -1612,7 +1631,14 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	srv := &http.Server{Addr: env("API_ADDR", ":8080"), Handler: withRequestID(withSecurityHeaders(mux)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	srv := &http.Server{
+		Addr:              env("API_ADDR", ":8080"),
+		Handler:           withRequestID(withSecurityHeaders(mux)),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      time.Duration(ollamaTimeoutSeconds+30) * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	log.Printf("API listening on %s", srv.Addr)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP server failed: %v", err)

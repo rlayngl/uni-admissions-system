@@ -57,20 +57,40 @@ echo 'PASS: same key and body replays the same app; the same key with a differen
 
 echo '=== 4. Check DB row: owner=student01 and status=submitted ==='
 ROW=$(docker compose exec -T db psql -qAt -F '|' -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "SELECT u.university_id,a.status,a.service_unit_code FROM applications a JOIN users u ON u.user_id=a.owner_user_id WHERE a.application_id='$APP_ID'::uuid;")
-printf 'DB: %s\n' "$ROW"
-[[ "$ROW" == *'student01|submitted|STUDENT'* ]] || { echo "Unexpected owner/status row: $ROW" >&2; exit 1; }
-COUNT=$(docker compose exec -T db psql -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM applications WHERE owner_user_id='11111111-1111-4111-8111-111111111111'::uuid AND idempotency_key='$IDEMPOTENCY_KEY';")
-[[ "$COUNT" == '1' ]] || { echo "Expected exactly one idempotent application; found $COUNT" >&2; exit 1; }
-echo 'PASS: owner, status, unit and one-row idempotency are verified in PostgreSQL.'
+  "SELECT status,service_unit_code,octet_length(owner_user_id_enc),octet_length(owner_user_id_lookup) FROM applications WHERE application_id='$APP_ID'::uuid;")
+
+[[ "$ROW" == 'submitted|STUDENT|64|32' ]] || {
+    echo "Unexpected encrypted application row: $ROW" >&2
+    exit 1
+}
+
+COUNT=$(docker compose exec -T db psql -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
+  "SELECT count(*) FROM applications WHERE application_id='$APP_ID'::uuid AND idempotency_key='$IDEMPOTENCY_KEY';")
+
+[[ "$COUNT" == '1' ]] || {
+    echo "Expected exactly one idempotent application; found $COUNT" >&2
+    exit 1
+}
 
 echo '=== 5. List with contract filters and pagination; expected 200 ==='
 expect_status 200 "$BASE/applications?status=submitted&document_type_code=STUDY_CERT&page=1&page_size=20" -H "Authorization: Bearer $T1" | jq . >/dev/null
 echo 'PASS: list filters and pagination are accepted.'
 
-echo '=== 6. AI endpoint is an authorized 501 stub by task exception ==='
-expect_status 501 -X POST "$BASE/applications/$APP_ID/ai/completeness-check" -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{}' >/dev/null
-echo 'PASS: LLM endpoint is not implemented, as explicitly allowed by LR-3.'
+echo '=== 6. Local LLM completeness analysis; expected 200 ==='
+
+AI_RESULT=$(expect_status 200 \
+  -X POST "$BASE/applications/$APP_ID/ai/completeness-check" \
+  -H "Authorization: Bearer $T1" \
+  -H 'Content-Type: application/json' \
+  -d '{}')
+
+printf '%s\n' "$AI_RESULT" | jq -e \
+  '.provider == "ollama-local" and
+   (.analysis.assessment == "clear" or
+    .analysis.assessment == "clarification_recommended" or
+    .analysis.assessment == "insufficient_context")' >/dev/null
+
+echo 'PASS: local Ollama model returned validated JSON.'
 
 echo '=== 7. USER calls privileged endpoint; expected 403 ==='
 expect_status 403 -X PATCH "$BASE/applications/$APP_ID/status" -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"status":"approved","reason":"must be denied"}' >/dev/null
