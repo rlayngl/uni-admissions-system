@@ -29,3 +29,5 @@ __pycache__/
 # Local binaries and security scan artifacts
 *.exe
 security/artifacts/
+# Generated per-deployment public-key pin (matching private key stays in .env).
+/web/channel-key.js

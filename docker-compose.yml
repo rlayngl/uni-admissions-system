@@ -71,6 +71,8 @@ services:
       API_ADDR: ${API_ADDR:-:8080}
       USER_ID_ENCRYPTION_KEY: ${USER_ID_ENCRYPTION_KEY:?Set USER_ID_ENCRYPTION_KEY in .env}
       USER_ID_LOOKUP_KEY: ${USER_ID_LOOKUP_KEY:?Set USER_ID_LOOKUP_KEY in .env}
+      CHANNEL_SIGNING_PRIVATE_KEY_B64: ${CHANNEL_SIGNING_PRIVATE_KEY_B64:?Run security/init-channel.ps1 to generate the channel signing key}
+      CHANNEL_ALLOW_CLEARTEXT_API: ${CHANNEL_ALLOW_CLEARTEXT_API:-false}
       MAIL_SMTP_ADDR: ${MAIL_SMTP_ADDR:-mailpit:1025}
       MAIL_FROM: ${MAIL_FROM:-documents-system@localhost}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
@@ -85,7 +87,7 @@ services:
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.22
     container_name: ollama
     volumes:
       - ollama_data:/root/.ollama

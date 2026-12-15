@@ -1631,9 +1631,20 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	signingKey, err := loadChannelSigningKey(os.Getenv("CHANNEL_SIGNING_PRIVATE_KEY_B64"))
+	if err != nil {
+		log.Fatalf("secure channel configuration failed: %v", err)
+	}
+	applicationHandler := withRequestID(withSecurityHeaders(mux))
+	secureHandler := newSecureChannel(applicationHandler, signingKey)
+	secureHandler.allowCleartextAPI = strings.EqualFold(strings.TrimSpace(os.Getenv("CHANNEL_ALLOW_CLEARTEXT_API")), "true")
+	if secureHandler.allowCleartextAPI {
+		log.Printf("WARNING: CHANNEL_ALLOW_CLEARTEXT_API is enabled; plaintext REST compatibility is active for previous-lab tools")
+	}
+
 	srv := &http.Server{
 		Addr:              env("API_ADDR", ":8080"),
-		Handler:           withRequestID(withSecurityHeaders(mux)),
+		Handler:           withRequestID(withSecurityHeaders(secureHandler)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      time.Duration(ollamaTimeoutSeconds+30) * time.Second,

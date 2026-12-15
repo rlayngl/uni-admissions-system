@@ -1,17 +1,19 @@
   'use strict';
   let token = '';
   async function api(path, method = 'GET', body) {
-    const options = {method, headers: {'Accept':'application/json'}};
-    if (token) options.headers.Authorization = 'Bearer ' + token;
-    if (body !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
+    const headers = {'Accept':'application/json'};
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const requestBody = body === undefined ? '' : JSON.stringify(body);
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
     try {
-      const response = await fetch('/api/v1' + path, options);
-      const raw = await response.text();
+      const response = await window.secureChannel.request('/api/v1' + path, method, headers, requestBody);
+      const raw = response.body;
       let data; try { data = raw ? JSON.parse(raw) : null; } catch { data = raw; }
-      document.querySelector('#out').textContent = JSON.stringify({http_status:response.status, request_id:response.headers.get('X-Request-ID'), response:data}, null, 2);
+      const requestIdEntry = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'x-request-id');
+      document.querySelector('#out').textContent = JSON.stringify({http_status:response.status, request_id:requestIdEntry?.[1]?.[0] || null, response:data}, null, 2);
       return {status:response.status, data};
     } catch (error) {
-      document.querySelector('#out').textContent = 'Ошибка соединения: ' + String(error);
+      document.querySelector('#out').textContent = 'Ошибка защищённого соединения: ' + String(error);
       return {status:0, data:null};
     }
   }
