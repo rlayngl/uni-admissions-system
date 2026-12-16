@@ -102,7 +102,7 @@ assessment:
 только clear, clarification_recommended или insufficient_context.
 
 summary:
-краткое содержание обращения.
+краткое содержание обращения, обязательно непустое, не более 300 символов.
 
 missing_details:
 массив из 0–5 конкретных сведений, которые желательно добавить.
@@ -218,11 +218,32 @@ func (l *LocalLLM) AnalyzeCompleteness(ctx context.Context, documentTypeCode, do
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return CompletenessAnalysis{}, time.Since(started), fmt.Errorf("%w: trailing data in analysis JSON", errInvalidModelResponse)
 	}
+	// Небольшие локальные модели иногда возвращают пустое поле summary,
+	// даже если остальная JSON-структура корректна. В таком случае используем
+	// исходный комментарий пользователя: это не добавляет выдуманных сведений.
+	result.Summary = normalizeCompletenessSummary(result.Summary, comment)
+
 	if err := validateCompletenessAnalysis(&result); err != nil {
 		return CompletenessAnalysis{}, time.Since(started), err
 	}
 
 	return result, time.Since(started), nil
+}
+
+func normalizeCompletenessSummary(summary, comment string) string {
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		summary = strings.TrimSpace(comment)
+	}
+	if summary == "" {
+		summary = "Комментарий к заявке не указан."
+	}
+
+	runes := []rune(summary)
+	if len(runes) > 900 {
+		summary = string(runes[:900])
+	}
+	return summary
 }
 
 func validateCompletenessAnalysis(result *CompletenessAnalysis) error {

@@ -80,7 +80,7 @@
 
     const lines = [];
 
-    lines.push('Результат AI-анализа');
+    lines.push('Результат AI-анализа:');
     lines.push('');
     lines.push(titles[analysis.assessment] || analysis.assessment);
     lines.push('');

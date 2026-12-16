@@ -109,8 +109,9 @@ func (a *App) aiCompletenessCheck(w http.ResponseWriter, r *http.Request, p *Pri
 				r.Context(), p,
 				"ai_draft_analysis",
 				"application_draft", "",
-				"timeout", r, map[string]any{
-					"model": a.llm.model,
+				"error", r, map[string]any{
+					"model":  a.llm.model,
+					"reason": "timeout",
 				},
 			)
 
@@ -125,8 +126,9 @@ func (a *App) aiCompletenessCheck(w http.ResponseWriter, r *http.Request, p *Pri
 				r.Context(), p,
 				"ai_draft_analysis",
 				"application_draft", "",
-				"unavailable", r, map[string]any{
-					"model": a.llm.model,
+				"error", r, map[string]any{
+					"model":  a.llm.model,
+					"reason": "unavailable",
 				},
 			)
 
@@ -146,8 +148,9 @@ func (a *App) aiCompletenessCheck(w http.ResponseWriter, r *http.Request, p *Pri
 				r.Context(), p,
 				"ai_draft_analysis",
 				"application_draft", "",
-				"invalid_model_response", r, map[string]any{
-					"model": a.llm.model,
+				"error", r, map[string]any{
+					"model":  a.llm.model,
+					"reason": "invalid_model_response",
 				},
 			)
 
