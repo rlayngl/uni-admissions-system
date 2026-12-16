@@ -35,20 +35,81 @@
     api('/applications?'+params.toString());
   }
   function getApp() { api('/applications/'+encodeURIComponent(document.querySelector('#appId').value.trim())); }
-  function aiCompletenessCheck() {
-    const id = document.querySelector('#appId').value.trim();
 
-    if (!id) {
-      document.querySelector('#out').textContent =
-          'Сначала создайте заявку или укажите её UUID.';
+  async function aiCompletenessCheck() {
+    const documentTypeCode =
+        document.querySelector('#type').value;
+
+    const comment =
+        document.querySelector('#comment').value.trim();
+
+    const resultElement =
+        document.querySelector('#aiResult');
+
+    resultElement.textContent = 'Локальная модель анализирует комментарий...';
+
+    const response = await api(
+        '/ai/completeness-check',
+        'POST',
+        {
+          document_type_code: documentTypeCode,
+          comment: comment
+        }
+    );
+
+    if (response.status !== 200 || !response.data) {
+      resultElement.textContent =
+          'Не удалось выполнить AI-анализ. ' +
+          'Посмотрите подробности в разделе «Ответ API».';
       return;
     }
 
-    api(
-        '/applications/' + encodeURIComponent(id) + '/ai/completeness-check',
-        'POST',
-        {}
+    const analysis = response.data.analysis;
+
+    if (!analysis) {
+      resultElement.textContent =
+          'Модель вернула ответ в неожиданном формате.';
+      return;
+    }
+
+    const titles = {
+      clear: 'Комментарий достаточно понятен',
+      clarification_recommended: 'Рекомендуется уточнить детали',
+      insufficient_context: 'Недостаточно информации'
+    };
+
+    const lines = [];
+
+    lines.push('Результат AI-анализа');
+    lines.push('');
+    lines.push(titles[analysis.assessment] || analysis.assessment);
+    lines.push('');
+    lines.push('Краткое содержание:');
+    lines.push(analysis.summary || 'Нет резюме.');
+
+    if (Array.isArray(analysis.missing_details) &&
+        analysis.missing_details.length > 0) {
+      lines.push('');
+      lines.push('Что желательно уточнить:');
+
+      analysis.missing_details.forEach((detail, index) => {
+        lines.push((index + 1) + '. ' + detail);
+      });
+    }
+
+    if (analysis.clarifying_question) {
+      lines.push('');
+      lines.push('Вопрос от AI:');
+      lines.push(analysis.clarifying_question);
+    }
+
+    lines.push('');
+    lines.push(
+        'Это рекомендация. Вы можете дополнить комментарий ' +
+        'или отправить заявку без изменений.'
     );
+
+    resultElement.textContent = lines.join('\n');
   }
   function changeStatus() { api('/applications/'+encodeURIComponent(document.querySelector('#appId').value.trim())+'/status','PATCH',{status:document.querySelector('#newStatus').value,reason:document.querySelector('#reason').value}); }
   async function issue() {
