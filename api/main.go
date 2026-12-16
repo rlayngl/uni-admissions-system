@@ -1623,7 +1623,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/applications/{application_id}/issue", a.admin(a.issue))
 	mux.HandleFunc("GET /api/v1/documents/{document_id}", a.auth(a.getDocument))
 	mux.HandleFunc("GET /api/v1/audit/events", a.auth(a.auditList))
-	mux.HandleFunc("POST /api/v1/applications/{application_id}/ai/completeness-check", a.auth(a.aiCompletenessCheck))
+	mux.HandleFunc("POST /api/v1/ai/completeness-check", a.auth(a.aiCompletenessCheck))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db.Ping(r.Context()) != nil || rdb.Ping(r.Context()).Err() != nil {
 			fail(w, http.StatusServiceUnavailable, "dependency unavailable")
